@@ -69,3 +69,104 @@ test('booking body: area sent as a number; a bad area id is refused', () => {
   assert.equal(b.validBooking({ ...ok, areaId: '315306' }), null);
   assert.match(b.validBooking({ ...ok, areaId: 'pergola' }), /areaId/);
 });
+
+// The shapes ResDiary returned live for 31/12/2026 (11-12-2026), trimmed.
+const NYE = {
+  TimeSlots: [
+    { TimeSlot: '2026-12-31T20:00:00.0000000', HasStandardAvailability: true, StandardAvailabilityFeeAmount: 0,
+      AvailablePromotions: [{ Id: 230475, FeeAmount: 370, LeaveTime: '21:25:00', BasePrice: 185 }] },
+    { TimeSlot: '2026-12-31T09:00:00.0000000', HasStandardAvailability: true, StandardAvailabilityFeeAmount: 0, AvailablePromotions: [] },
+  ],
+  Promotions: [
+    { Id: 230475, Name: "New Year's Eve Dinner\t", MayRequireCreditCard: false, MayRequireDeposit: true, FullPrice: 185, IsInternalOnly: false },
+    { Id: 222848, Name: 'Jazz Night', MayRequireCreditCard: false, MayRequireDeposit: false, FullPrice: 0, IsInternalOnly: false },
+    { Id: 1, Name: 'Staff only', MayRequireDeposit: false, IsInternalOnly: true },
+  ],
+  StandardAvailabilityMayRequireCreditCard: false,
+};
+
+test('availability: promotions listed by name and price, internal ones left out', () => {
+  const out = b.normaliseAvailability(NYE);
+  assert.deepEqual(out.promotions, [
+    { id: '230475', name: "New Year's Eve Dinner", price: 185, payUpFront: true },
+    { id: '222848', name: 'Jazz Night', price: 0, payUpFront: false },
+  ]);
+  assert.deepEqual(out.slots.find((s) => s.time === '20:00').fees, { 230475: 370 });
+});
+
+test('availability: a paid promotion asked for reads as card required', () => {
+  assert.equal(b.normaliseAvailability(NYE, '230475').cardRequired, true);
+  assert.equal(b.normaliseAvailability(NYE, '222848').cardRequired, false);
+  assert.equal(b.normaliseAvailability(NYE).cardRequired, false);
+});
+
+test('a booking held for payment is not a booking', () => {
+  assert.equal(b.awaitingPayment({ Booking: { Reference: 'BR3TDNVY', Status: 'PendingPayment' } }), true);
+  assert.equal(b.awaitingPayment({ Status: 'AwaitingDeposit' }), true);
+  assert.equal(b.awaitingPayment({ Booking: { Reference: 'B4CJVLKW', Status: 'Confirmed' } }), false);
+  assert.equal(b.awaitingPayment({ Reference: 'X1' }), false);
+});
+
+test('booking outcome: success, held for payment, card guarantee, gone', () => {
+  assert.deepEqual(b.bookingOutcome(true, 200, { Status: 'Success', Booking: { Reference: 'B4CJVLKW' } }),
+    { http: 200, body: { ok: true, reference: 'B4CJVLKW', status: 'Success' } });
+
+  // The NYE answer of 11-12-2026 (BR3TDNVY) as ResDiary's widget reads it.
+  const held = b.bookingOutcome(true, 200, {
+    Status: 'PaymentRequired', Booking: { Reference: 'BR3TDNVY' },
+    StripePublishableKey: 'pk_live_x', StripeAccountId: 'acct_1', PaymentIntentSecret: 'pi_1_secret_2', PaymentAmount: 370,
+  });
+  assert.equal(held.http, 402);
+  assert.deepEqual(held.body.payment, { reference: 'BR3TDNVY', mode: 'payment', publishableKey: 'pk_live_x', accountId: 'acct_1', clientSecret: 'pi_1_secret_2', amount: 370 });
+
+  const guarantee = b.bookingOutcome(true, 200, { Status: 'CreditCardRequired', Booking: { Reference: 'X1' }, StripePublishableKey: 'pk', SetupIntentClientSecret: 'seti_secret' });
+  assert.equal(guarantee.body.payment.mode, 'setup');
+  assert.equal(guarantee.body.payment.clientSecret, 'seti_secret');
+
+  // Held but no card details: never a booking.
+  assert.equal(b.bookingOutcome(true, 200, { Status: 'PaymentRequired', Booking: { Reference: 'X2' } }).body.reason, 'card_required');
+  assert.equal(b.bookingOutcome(true, 200, { Status: 'NoAvailability' }).body.reason, 'taken');
+  assert.equal(b.bookingOutcome(true, 200, { Status: 'Failure' }).body.ok, false);
+  // An older answer with a reference and no status still books.
+  assert.equal(b.bookingOutcome(true, 200, { Reference: 'OLD1' }).body.ok, true);
+});
+
+// NYE 31/12/2026 per area, as ResDiary answered live 11-12-2026 (trimmed).
+const slot = (t, promos = []) => ({ TimeSlot: `2026-12-31T${t}:00`, HasStandardAvailability: true, AvailablePromotions: promos.map((Id) => ({ Id })) });
+const AREA = { indoor: { id: '317570', name: 'Restaurant (Indoor)' }, pergola: { id: '317572', name: 'Pergola (Outdoor)' }, sunbed: { id: '317574', name: 'Sunbed for 2' } };
+
+test('areas: each slot lists the areas that offer the promotion then; an area that never does is left out', () => {
+  const base = b.normaliseAvailability({ TimeSlots: [slot('19:00', [230475]), slot('20:00', [230475]), slot('22:00')] }, '230475');
+  const perArea = [
+    { area: AREA.indoor, norm: b.normaliseAvailability({ TimeSlots: [slot('19:00', [230475]), slot('20:00', [230475])] }, '230475') },
+    { area: AREA.pergola, norm: b.normaliseAvailability({ TimeSlots: [slot('20:00', [230475])] }, '230475') },
+    { area: AREA.sunbed, norm: b.normaliseAvailability({ TimeSlots: [slot('19:00'), slot('20:00'), slot('22:00')] }, '230475') },
+  ];
+  const out = b.mergeAreas(base, perArea, '230475', new Set(['317570', '317572']));
+  assert.deepEqual(out.areas.map((a) => a.name), ['Restaurant (Indoor)', 'Pergola (Outdoor)']);
+  assert.deepEqual(Object.fromEntries(out.slots.map((s) => [s.time, s.areaIds])), { '19:00': ['317570'], '20:00': ['317570', '317572'], '22:00': [] });
+});
+
+test('areas: every area answering the same means AreaId was ignored — no areas', () => {
+  const same = b.normaliseAvailability({ TimeSlots: [slot('20:00')] });
+  const out = b.mergeAreas(same, [{ area: AREA.indoor, norm: same }, { area: AREA.pergola, norm: same }], null, null);
+  assert.deepEqual(out.areas, []);
+});
+
+test('areas: read from Setup, asked per area, offers kept', async () => {
+  const asked = [];
+  const bodies = {
+    any: { TimeSlots: [slot('20:00', [230475])] },
+    317570: { TimeSlots: [slot('20:00', [230475])] },
+    317572: { TimeSlots: [] },
+    317574: { TimeSlots: [slot('20:00')] },
+  };
+  const { out } = await require('./resdiary-booking').availabilityWithAreas({
+    date: '2099-12-31', partySize: 2, promotionId: '230475',
+    search: async (areaId, size) => { asked.push(`${areaId ?? 'any'}@${size}`); return bodies[areaId ?? 'any']; },
+    setup: async () => ({ Areas: [{ Id: 317570, Name: 'Restaurant (Indoor)' }, { Id: 317572, Name: 'Pergola (Outdoor)' }, { Id: 317574, Name: 'Sunbed for 2' }] }),
+  });
+  assert.deepEqual(out.areas.map((a) => a.id), ['317570']);
+  assert.deepEqual(out.slots[0].areaIds, ['317570']);
+  assert.deepEqual(asked, ['any@2', '317570@2', '317572@2', '317574@2']);
+});

@@ -4,9 +4,31 @@
  * there rather than click and go to an external site").
  *
  *   POST /resdiary/availability { date, partySize, promotionId? }
- *        → { ok, slots: [{ time, promotionIds, areaIds }], areas: [{ id, name }], cardRequired, raw? }
+ *        → { ok, slots: [{ time, promotionIds, areaIds, fees?, standardFee? }], areas: [{ id, name }],
+ *            promotions: [{ id, name, price, payUpFront }], cardRequired, raw? }
  *   POST /resdiary/book { date, time, partySize, promotionId?, areaId?, customer, specialRequests? }
- *        → { ok, reference, status, raw? }
+ *        → 200 { ok, reference, status }                       booked
+ *        → 402 { ok: false, reason: 'payment_required', payment } held, pay it
+ *   POST /resdiary/booking-status { reference } → { ok, reference, status }
+ *
+ * ── Areas: asked one by one ───────────────────────────────────────────────
+ * AvailabilitySearch names no areas (proven live 11-12-2026), so the page had
+ * no Area picker. ResDiary's own booking page reads the areas from Setup and
+ * asks AvailabilitySearch once per area (AreaId); /availability does the
+ * same (availabilityWithAreas). On a night with a promotion, an area that
+ * never offers it (Sunbed for 2 on NYE) is left out, not greyed.
+ *
+ * ── Paid up front: the table is HELD until the guest pays ────────────────
+ * A promotion with a fee (NYE Dinner: €185 a head) answers the booking with
+ * Status "PaymentRequired" (a deposit) or "CreditCardRequired" (a card
+ * guarantee): a held table, not a booking — nothing in the diary, no email
+ * until it is paid. Live 11-12-2026 the page took such a hold for a booking
+ * and said thank you (BR3TDNVY). Now the hold's Stripe details go back to
+ * the page, which takes the card with ResDiary's own key and account
+ * (Stripe.js, bank check included) exactly as ResDiary's booking page does
+ * (its widget-jquery.js, read 11-12-2026): PaymentIntentSecret is paid with
+ * confirmCardPayment, SetupIntentClientSecret saved with confirmCardSetup,
+ * and ResDiary confirms the table itself. /booking-status reads it back.
  *
  * Both go through the Consumer API with the same credentials as every other
  * call here (only this service's static egress is whitelisted).
@@ -47,8 +69,22 @@ function areasOf(body) {
     .map((a) => ({ id: String(a.id), name: a.name.trim() }));
 }
 
+/** The day's promotions as ResDiary lists them; internal-only ones left out. */
+function promotionsOf(body) {
+  const list = Array.isArray(body?.Promotions) ? body.Promotions : [];
+  return list
+    .filter((p) => p && p.Id != null && p.IsInternalOnly !== true)
+    .map((p) => ({
+      id: String(p.Id),
+      name: String(p.Name ?? '').trim(),
+      price: typeof p.FullPrice === 'number' ? p.FullPrice : null,
+      payUpFront: p.MayRequireDeposit === true || p.MayRequireCreditCard === true,
+    }))
+    .filter((p) => p.name);
+}
+
 /** AvailabilitySearch answer → the slots a guest can pick. */
-function normaliseAvailability(body) {
+function normaliseAvailability(body, promotionId) {
   const list = Array.isArray(body?.TimeSlots) ? body.TimeSlots : Array.isArray(body) ? body : [];
   const areas = areasOf(body);
   const slots = [];
@@ -60,14 +96,60 @@ function normaliseAvailability(body) {
     const promos = Array.isArray(s?.AvailablePromotions) ? s.AvailablePromotions : [];
     // Which areas still have a table at this time; a slot that doesn't say has them all.
     const areaIds = (idsOf(s?.AvailableAreaIds) ?? idsOf(s?.AreaIds) ?? idsOf(s?.AvailableAreas) ?? idsOf(s?.Areas) ?? areas.map((a) => a.id)).map(String);
-    slots.push({ time, promotionIds: promos.map((p) => p?.Id ?? p?.PromotionId).filter((x) => x != null), areaIds });
+    // What each promotion charges up front at this time (FeeAmount, for the whole party).
+    const fees = {};
+    for (const p of promos) {
+      const id = p?.Id ?? p?.PromotionId;
+      if (id != null && typeof p?.FeeAmount === 'number' && p.FeeAmount > 0) fees[String(id)] = p.FeeAmount;
+    }
+    const standardFee = typeof s?.StandardAvailabilityFeeAmount === 'number' && s.StandardAvailabilityFeeAmount > 0 ? s.StandardAvailabilityFeeAmount : 0;
+    slots.push({
+      time,
+      promotionIds: promos.map((p) => p?.Id ?? p?.PromotionId).filter((x) => x != null),
+      areaIds,
+      ...(Object.keys(fees).length ? { fees } : {}),
+      ...(standardFee ? { standardFee } : {}),
+    });
   }
   slots.sort((a, b) => a.time.localeCompare(b.time));
+  const promotions = promotionsOf(body);
+  const asked = promotionId != null && promotionId !== '' ? String(promotionId) : null;
   const cardRequired =
     body?.StandardAvailabilityMayRequireCreditCard === true ||
     body?.PromotionsRequireCreditCard === true ||
-    body?.CreditCardRequired === true;
-  return { slots, areas, cardRequired };
+    body?.CreditCardRequired === true ||
+    (asked != null && (promotions.some((p) => p.id === asked && p.payUpFront) || slots.some((sl) => sl.fees?.[asked] > 0)));
+  return { slots, areas, promotions, cardRequired };
+}
+
+/** One area's slots, as a key: identical keys for every area mean AreaId was ignored. */
+const slotKey = (norm) => norm.slots.map((sl) => `${sl.time}:${sl.promotionIds.join("+")}`).join(",");
+
+/** An area has this time (under the promotion, when there is one). */
+function areaHas(norm, time, promotionId) {
+  const sl = norm.slots.find((x) => x.time === time);
+  if (!sl) return false;
+  return promotionId ? sl.promotionIds.map(String).includes(String(promotionId)) : true;
+}
+
+/**
+ * The whole-diary answer plus one answer per area (asked with AreaId) → each
+ * slot's areas. Pure, for tests.
+ *   base     normaliseAvailability of the search without an area
+ *   perArea  [{ area: { id, name }, norm }] at the party's size
+ *   offers   ids of the areas that offer the promotion at all (null = all)
+ * When every area answered the same, AreaId was not honoured: no areas.
+ */
+function mergeAreas(base, perArea, promotionId, offers) {
+  if (!perArea.length) return base;
+  const keys = new Set(perArea.map((p) => slotKey(p.norm)));
+  if (perArea.length > 1 && keys.size === 1) return { ...base, areas: [], slots: base.slots.map((sl) => ({ ...sl, areaIds: [] })) };
+  const shown = perArea.filter((p) => !offers || offers.has(p.area.id));
+  const slots = base.slots.map((sl) => ({
+    ...sl,
+    areaIds: shown.filter((p) => areaHas(p.norm, sl.time, promotionId)).map((p) => p.area.id),
+  }));
+  return { ...base, areas: shown.map((p) => p.area), slots };
 }
 
 /** "+357 99 123456" → { MobileCountryCode: "+357", Mobile: "99123456" } (best effort). */
@@ -121,6 +203,99 @@ function bookingReference(body) {
   return body?.Booking?.Reference ?? body?.Reference ?? body?.BookingReference ?? null;
 }
 
+/** A booking ResDiary holds until it is paid ("PaymentRequired" …) is not a booking. */
+function awaitingPayment(body) {
+  const status = String(body?.Status ?? body?.Booking?.Status ?? body?.BookingStatus ?? '');
+  return /pend|await|unpaid|payment ?required|credit ?card ?required|authentication ?required/i.test(status);
+}
+
+/**
+ * BookingWithStripeToken's answer → what /book replies. Pure, for tests.
+ * Statuses are ResDiary's own (widget BookingStatus): Success, NoAvailability,
+ * CustomerBlocked, InvalidPromotion, InvalidBooking, PaymentRequired,
+ * CreditCardRequired, Failure, StripeError, PaymentFailed,
+ * StripeAuthenticationRequired.
+ */
+function bookingOutcome(httpOk, httpStatus, body) {
+  const status = body?.Status ?? null;
+  const reference = bookingReference(body);
+  if (httpOk && reference && (status === 'Success' || status == null) && !awaitingPayment(body)) {
+    return { http: 200, body: { ok: true, reference, status } };
+  }
+  if (httpOk && (status === 'PaymentRequired' || status === 'CreditCardRequired')) {
+    const setup = status === 'CreditCardRequired';
+    const clientSecret = setup ? body?.SetupIntentClientSecret : body?.PaymentIntentSecret;
+    if (reference && body?.StripePublishableKey && clientSecret) {
+      return {
+        http: 402,
+        body: {
+          ok: false,
+          reason: 'payment_required',
+          payment: {
+            reference,
+            mode: setup ? 'setup' : 'payment',
+            publishableKey: body.StripePublishableKey,
+            accountId: body.StripeAccountId ?? null,
+            clientSecret,
+            amount: typeof body.PaymentAmount === 'number' ? body.PaymentAmount : null,
+          },
+        },
+      };
+    }
+    return { http: 402, body: { ok: false, reason: 'card_required', error: 'ResDiary wants a card but sent no card details', status } };
+  }
+  if (status === 'NoAvailability') return { http: 409, body: { ok: false, reason: 'taken', error: 'That time has gone', status } };
+  if (httpOk && reference && awaitingPayment(body)) {
+    return { http: 402, body: { ok: false, reason: 'card_required', error: 'ResDiary is holding it for payment', status } };
+  }
+  const cardRequired = /credit ?card|stripe|deposit/i.test(JSON.stringify(body ?? ''));
+  return {
+    http: httpOk ? 502 : httpStatus === 400 ? 409 : 502,
+    body: { ok: false, reason: cardRequired ? 'card_required' : 'refused', error: `ResDiary did not take the booking (HTTP ${httpStatus}${status ? `, ${status}` : ''})`, status },
+  };
+}
+
+const AREAS_TTL_MS = 10 * 60 * 1000;
+const areasCache = new Map(); // date → { at, areas }
+const offersCache = new Map(); // date|promotion → { at, ids }
+const fresh = (hit) => hit && Date.now() - hit.at < AREAS_TTL_MS;
+
+/**
+ * /availability's answer with each slot's areas, from three kinds of read
+ * passed in (so a test or a stand-in can feed them): search(areaId?, partySize)
+ * → an AvailabilitySearch body, setup() → a Setup body. Areas and which of
+ * them offer the night's promotion (asked for 2) are kept 10 minutes.
+ */
+async function availabilityWithAreas({ date, partySize, promotionId, search, setup }) {
+  const baseBody = await search(null, partySize);
+  const base = normaliseAvailability(baseBody, promotionId);
+  let areas = fresh(areasCache.get(date)) ? areasCache.get(date).areas : null;
+  if (!areas) {
+    try {
+      areas = areasOf(await setup());
+    } catch (err) {
+      console.warn('[resdiary-booking] setup failed, no areas:', err.message);
+      areas = [];
+    }
+    areasCache.set(date, { at: Date.now(), areas });
+  }
+  if (!areas.length) return { base, baseBody, out: base };
+  const perArea = await Promise.all(areas.map(async (area) => ({ area, norm: normaliseAvailability(await search(area.id, partySize), promotionId) })));
+  let offers = null;
+  const anyPromos = base.slots.some((sl) => sl.promotionIds.length);
+  if (promotionId && anyPromos) {
+    const key = `${date}|${promotionId}`;
+    let hit = offersCache.get(key);
+    if (!fresh(hit)) {
+      const atTwo = partySize === 2 ? perArea : await Promise.all(areas.map(async (area) => ({ area, norm: normaliseAvailability(await search(area.id, 2), promotionId) })));
+      hit = { at: Date.now(), ids: atTwo.filter((p) => p.norm.slots.some((sl) => sl.promotionIds.map(String).includes(String(promotionId)))).map((p) => p.area.id) };
+      offersCache.set(key, hit);
+    }
+    offers = new Set(hit.ids);
+  }
+  return { base, baseBody, out: mergeAreas(base, perArea, promotionId, offers) };
+}
+
 function registerBookingRoutes(app, { authorized }) {
   const guard = (req, res) => {
     if (!authorized(req)) { res.status(403).json({ error: 'forbidden' }); return null; }
@@ -138,17 +313,25 @@ function registerBookingRoutes(app, { authorized }) {
     if (!isDate(date) || !Number.isInteger(n) || n < 1 || n > 20) {
       return res.status(400).json({ error: 'expected { date: YYYY-MM-DD, partySize: 1–20, promotionId? }' });
     }
-    try {
+    const base = `/api/ConsumerApi/v1/Restaurant/${encodeURIComponent(site)}`;
+    const search = async (areaId, size) => {
       const r = await rd.rdSendJson(
         'POST',
-        `/api/ConsumerApi/v1/Restaurant/${encodeURIComponent(site)}/AvailabilitySearch`,
-        { VisitDate: date, PartySize: n, ChannelCode: CHANNEL, ...(promotionId ? { PromotionId: Number(promotionId) } : {}) },
+        `${base}/AvailabilitySearch`,
+        { VisitDate: date, PartySize: size, ChannelCode: CHANNEL, ...(promotionId ? { PromotionId: Number(promotionId) } : {}), ...(areaId ? { AreaId: Number(areaId) } : {}) },
         { maxAttempts: 2 }, // a read: safe to retry
       );
-      if (!r.ok) return res.status(502).json({ ok: false, error: `ResDiary answered ${r.status}`, status: r.status, body: r.body });
-      const out = normaliseAvailability(r.body);
-      return res.json({ ok: true, ...out, ...(req.query.raw ? { raw: r.body } : {}) });
+      if (!r.ok) throw Object.assign(new Error(`ResDiary answered ${r.status}`), { status: r.status, body: r.body });
+      return r.body;
+    };
+    try {
+      const { baseBody, out } = await availabilityWithAreas({
+        date, partySize: n, promotionId, search,
+        setup: () => rd.rdGet(`${base}/Setup`, { query: { date, channelCode: CHANNEL } }),
+      });
+      return res.json({ ok: true, ...out, ...(req.query.raw ? { raw: baseBody } : {}) });
     } catch (err) {
+      if (err.status) return res.status(502).json({ ok: false, error: err.message, status: err.status, body: err.body });
       const blocked = err instanceof rd.CloudflareBlockedError;
       return res.status(502).json({ ok: false, error: err.message, ...(blocked ? { hint: 'This egress IP is not whitelisted by ResDiary.' } : {}) });
     }
@@ -167,27 +350,36 @@ function registerBookingRoutes(app, { authorized }) {
         bookingPayload({ ...b, partySize: Number(b.partySize) }),
         { maxAttempts: 1 }, // never replay a booking
       );
-      const reference = bookingReference(r.body);
-      if (!r.ok || !reference) {
-        const cardRequired = /credit ?card|stripe|deposit/i.test(JSON.stringify(r.body ?? ''));
-        return res.status(r.ok ? 502 : r.status === 400 ? 409 : 502).json({
-          ok: false,
-          reason: cardRequired ? 'card_required' : 'refused',
-          error: `ResDiary did not take the booking (HTTP ${r.status})`,
-          status: r.status,
-          body: r.body,
-        });
-      }
-      return res.json({ ok: true, reference, status: r.body?.Status ?? null, ...(req.query.raw ? { raw: r.body } : {}) });
+      const out = bookingOutcome(r.ok, r.status, r.body);
+      // The answer's shape, never its values (a client secret is in there).
+      if (!out.body.ok) console.warn('[resdiary-booking] not booked:', r.status, r.body?.Status ?? null, Object.keys(r.body || {}).join(','));
+      return res.status(out.http).json(out.body);
     } catch (err) {
       const blocked = err instanceof rd.CloudflareBlockedError;
       // Unknown outcome: the booking MAY exist. Say so rather than inviting a retry.
       return res.status(502).json({ ok: false, reason: 'unknown', error: err.message, ...(blocked ? { hint: 'This egress IP is not whitelisted by ResDiary.' } : {}) });
     }
   });
+
+  // A booking as the diary has it now — after a held table is paid, proof it
+  // was confirmed. Read-only; answers its status and nothing personal.
+  app.post('/resdiary/booking-status', async (req, res) => {
+    const site = guard(req, res);
+    if (!site) return;
+    const reference = String((req.body || {}).reference || '').trim();
+    if (!/^[A-Z0-9]{4,16}$/i.test(reference)) return res.status(400).json({ error: 'expected { reference }' });
+    try {
+      const body = await rd.rdGet(`/api/ConsumerApi/v1/Restaurant/${encodeURIComponent(site)}/Booking/${encodeURIComponent(reference)}`);
+      const status = body?.Status ?? body?.BookingStatus ?? body?.Booking?.Status ?? null;
+      return res.json({ ok: true, reference, status, keys: Object.keys(body || {}) });
+    } catch (err) {
+      return res.status(502).json({ ok: false, reference, error: String(err.message).slice(0, 200) });
+    }
+  });
 }
 
 module.exports = {
   registerBookingRoutes,
-  _internal: { normaliseAvailability, areasOf, bookingPayload, validBooking, bookingReference, splitMobile, hhmm },
+  availabilityWithAreas,
+  _internal: { normaliseAvailability, areasOf, promotionsOf, mergeAreas, bookingPayload, validBooking, bookingReference, awaitingPayment, bookingOutcome, splitMobile, hhmm },
 };
