@@ -7,14 +7,21 @@
  *        → { ok, slots: [{ time, promotionIds, areaIds, fees?, standardFee? }], areas: [{ id, name }],
  *            promotions: [{ id, name, price, payUpFront }], cardRequired, raw? }
  *   POST /resdiary/book { date, time, partySize, promotionId?, areaId?, customer, specialRequests? }
- *        → { ok, reference, status, raw? }
+ *        → 200 { ok, reference, status }                       booked
+ *        → 402 { ok: false, reason: 'payment_required', payment } held, pay it
+ *   POST /resdiary/booking-status { reference } → { ok, reference, status }
  *
- * ── Paid up front: never booked here ──────────────────────────────────────
- * A promotion with a fee (NYE Dinner: €185 a head, live 11-12-2026) needs a
- * card. Booked here without one, ResDiary returned a reference for a booking
- * waiting on payment that never reached the diary or sent an email, and the
- * page said thank you. So /book first asks AvailabilitySearch what the time
- * costs and refuses (402 card_required) anything that is not free.
+ * ── Paid up front: the table is HELD until the guest pays ────────────────
+ * A promotion with a fee (NYE Dinner: €185 a head) answers the booking with
+ * Status "PaymentRequired" (a deposit) or "CreditCardRequired" (a card
+ * guarantee): a held table, not a booking — nothing in the diary, no email
+ * until it is paid. Live 11-12-2026 the page took such a hold for a booking
+ * and said thank you (BR3TDNVY). Now the hold's Stripe details go back to
+ * the page, which takes the card with ResDiary's own key and account
+ * (Stripe.js, bank check included) exactly as ResDiary's booking page does
+ * (its widget-jquery.js, read 11-12-2026): PaymentIntentSecret is paid with
+ * confirmCardPayment, SetupIntentClientSecret saved with confirmCardSetup,
+ * and ResDiary confirms the table itself. /booking-status reads it back.
  *
  * Both go through the Consumer API with the same credentials as every other
  * call here (only this service's static egress is whitelisted).
@@ -108,24 +115,6 @@ function normaliseAvailability(body, promotionId) {
   return { slots, areas, promotions, cardRequired };
 }
 
-/**
- * What ResDiary charges up front for this time: the promotion's fee, else a
- * plain table's. 0 = free; null = the time isn't offered (under the promotion).
- * A promotion marked deposit/card with no fee listed still counts as paid.
- */
-function upFrontFee(norm, time, promotionId) {
-  const slot = norm.slots.find((sl) => sl.time === time);
-  if (!slot) return null;
-  if (promotionId != null && promotionId !== '') {
-    const id = String(promotionId);
-    if (!slot.promotionIds.map(String).includes(id)) return null;
-    if (slot.fees?.[id] > 0) return slot.fees[id];
-    const promo = norm.promotions.find((p) => p.id === id);
-    return promo?.payUpFront ? promo.price || 1 : 0;
-  }
-  return slot.standardFee || 0;
-}
-
 /** "+357 99 123456" → { MobileCountryCode: "+357", Mobile: "99123456" } (best effort). */
 function splitMobile(phone) {
   const raw = String(phone || '').replace(/[^\d+]/g, '');
@@ -177,10 +166,56 @@ function bookingReference(body) {
   return body?.Booking?.Reference ?? body?.Reference ?? body?.BookingReference ?? null;
 }
 
-/** A booking ResDiary holds until it is paid ("PendingPayment" …) is not a booking. */
+/** A booking ResDiary holds until it is paid ("PaymentRequired" …) is not a booking. */
 function awaitingPayment(body) {
-  const status = String(body?.Booking?.Status ?? body?.Status ?? body?.BookingStatus ?? '');
-  return /pend|await|unpaid|payment ?required/i.test(status);
+  const status = String(body?.Status ?? body?.Booking?.Status ?? body?.BookingStatus ?? '');
+  return /pend|await|unpaid|payment ?required|credit ?card ?required|authentication ?required/i.test(status);
+}
+
+/**
+ * BookingWithStripeToken's answer → what /book replies. Pure, for tests.
+ * Statuses are ResDiary's own (widget BookingStatus): Success, NoAvailability,
+ * CustomerBlocked, InvalidPromotion, InvalidBooking, PaymentRequired,
+ * CreditCardRequired, Failure, StripeError, PaymentFailed,
+ * StripeAuthenticationRequired.
+ */
+function bookingOutcome(httpOk, httpStatus, body) {
+  const status = body?.Status ?? null;
+  const reference = bookingReference(body);
+  if (httpOk && reference && (status === 'Success' || status == null) && !awaitingPayment(body)) {
+    return { http: 200, body: { ok: true, reference, status } };
+  }
+  if (httpOk && (status === 'PaymentRequired' || status === 'CreditCardRequired')) {
+    const setup = status === 'CreditCardRequired';
+    const clientSecret = setup ? body?.SetupIntentClientSecret : body?.PaymentIntentSecret;
+    if (reference && body?.StripePublishableKey && clientSecret) {
+      return {
+        http: 402,
+        body: {
+          ok: false,
+          reason: 'payment_required',
+          payment: {
+            reference,
+            mode: setup ? 'setup' : 'payment',
+            publishableKey: body.StripePublishableKey,
+            accountId: body.StripeAccountId ?? null,
+            clientSecret,
+            amount: typeof body.PaymentAmount === 'number' ? body.PaymentAmount : null,
+          },
+        },
+      };
+    }
+    return { http: 402, body: { ok: false, reason: 'card_required', error: 'ResDiary wants a card but sent no card details', status } };
+  }
+  if (status === 'NoAvailability') return { http: 409, body: { ok: false, reason: 'taken', error: 'That time has gone', status } };
+  if (httpOk && reference && awaitingPayment(body)) {
+    return { http: 402, body: { ok: false, reason: 'card_required', error: 'ResDiary is holding it for payment', status } };
+  }
+  const cardRequired = /credit ?card|stripe|deposit/i.test(JSON.stringify(body ?? ''));
+  return {
+    http: httpOk ? 502 : httpStatus === 400 ? 409 : 502,
+    body: { ok: false, reason: cardRequired ? 'card_required' : 'refused', error: `ResDiary did not take the booking (HTTP ${httpStatus}${status ? `, ${status}` : ''})`, status },
+  };
 }
 
 function registerBookingRoutes(app, { authorized }) {
@@ -222,22 +257,6 @@ function registerBookingRoutes(app, { authorized }) {
     const invalid = validBooking(req.body);
     if (invalid) return res.status(400).json({ error: invalid });
     const b = req.body;
-    // Paid up front → never booked here (see the header).
-    try {
-      const check = await rd.rdSendJson(
-        'POST',
-        `/api/ConsumerApi/v1/Restaurant/${encodeURIComponent(site)}/AvailabilitySearch`,
-        { VisitDate: b.date, PartySize: Number(b.partySize), ChannelCode: CHANNEL, ...(b.promotionId ? { PromotionId: Number(b.promotionId) } : {}) },
-        { maxAttempts: 2 }, // a read: safe to retry
-      );
-      if (!check.ok) return res.status(502).json({ ok: false, reason: 'refused', error: `ResDiary answered ${check.status} to the price check` });
-      const fee = upFrontFee(normaliseAvailability(check.body, b.promotionId), b.time, b.promotionId);
-      if (fee === null) return res.status(409).json({ ok: false, reason: 'taken', error: 'That time is no longer offered' });
-      if (fee > 0) return res.status(402).json({ ok: false, reason: 'card_required', fee, error: 'Paid up front: book it on ResDiary' });
-    } catch (err) {
-      const blocked = err instanceof rd.CloudflareBlockedError;
-      return res.status(502).json({ ok: false, reason: 'refused', error: err.message, ...(blocked ? { hint: 'This egress IP is not whitelisted by ResDiary.' } : {}) });
-    }
     try {
       const r = await rd.rdSendJson(
         'POST',
@@ -245,31 +264,35 @@ function registerBookingRoutes(app, { authorized }) {
         bookingPayload({ ...b, partySize: Number(b.partySize) }),
         { maxAttempts: 1 }, // never replay a booking
       );
-      const reference = bookingReference(r.body);
-      if (r.ok && reference && awaitingPayment(r.body)) {
-        console.warn('[resdiary-booking] held for payment, not booked:', reference, r.body?.Booking?.Status ?? r.body?.Status);
-        return res.status(402).json({ ok: false, reason: 'card_required', error: 'ResDiary is holding it for payment', status: r.status });
-      }
-      if (!r.ok || !reference) {
-        const cardRequired = /credit ?card|stripe|deposit/i.test(JSON.stringify(r.body ?? ''));
-        return res.status(r.ok ? 502 : r.status === 400 ? 409 : 502).json({
-          ok: false,
-          reason: cardRequired ? 'card_required' : 'refused',
-          error: `ResDiary did not take the booking (HTTP ${r.status})`,
-          status: r.status,
-          body: r.body,
-        });
-      }
-      return res.json({ ok: true, reference, status: r.body?.Status ?? null, ...(req.query.raw ? { raw: r.body } : {}) });
+      const out = bookingOutcome(r.ok, r.status, r.body);
+      // The answer's shape, never its values (a client secret is in there).
+      if (!out.body.ok) console.warn('[resdiary-booking] not booked:', r.status, r.body?.Status ?? null, Object.keys(r.body || {}).join(','));
+      return res.status(out.http).json(out.body);
     } catch (err) {
       const blocked = err instanceof rd.CloudflareBlockedError;
       // Unknown outcome: the booking MAY exist. Say so rather than inviting a retry.
       return res.status(502).json({ ok: false, reason: 'unknown', error: err.message, ...(blocked ? { hint: 'This egress IP is not whitelisted by ResDiary.' } : {}) });
     }
   });
+
+  // A booking as the diary has it now — after a held table is paid, proof it
+  // was confirmed. Read-only; answers its status and nothing personal.
+  app.post('/resdiary/booking-status', async (req, res) => {
+    const site = guard(req, res);
+    if (!site) return;
+    const reference = String((req.body || {}).reference || '').trim();
+    if (!/^[A-Z0-9]{4,16}$/i.test(reference)) return res.status(400).json({ error: 'expected { reference }' });
+    try {
+      const body = await rd.rdGet(`/api/ConsumerApi/v1/Restaurant/${encodeURIComponent(site)}/Booking/${encodeURIComponent(reference)}`);
+      const status = body?.Status ?? body?.BookingStatus ?? body?.Booking?.Status ?? null;
+      return res.json({ ok: true, reference, status, keys: Object.keys(body || {}) });
+    } catch (err) {
+      return res.status(502).json({ ok: false, reference, error: String(err.message).slice(0, 200) });
+    }
+  });
 }
 
 module.exports = {
   registerBookingRoutes,
-  _internal: { normaliseAvailability, areasOf, promotionsOf, upFrontFee, bookingPayload, validBooking, bookingReference, awaitingPayment, splitMobile, hhmm },
+  _internal: { normaliseAvailability, areasOf, promotionsOf, bookingPayload, validBooking, bookingReference, awaitingPayment, bookingOutcome, splitMobile, hhmm },
 };

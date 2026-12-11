@@ -100,20 +100,33 @@ test('availability: a paid promotion asked for reads as card required', () => {
   assert.equal(b.normaliseAvailability(NYE).cardRequired, false);
 });
 
-test('up-front fee: paid promotion refused, unoffered time null, plain table free', () => {
-  const norm = b.normaliseAvailability(NYE);
-  assert.equal(b.upFrontFee(norm, '20:00', '230475'), 370);
-  assert.equal(b.upFrontFee(norm, '09:00', '230475'), null);
-  assert.equal(b.upFrontFee(norm, '21:00', '230475'), null);
-  assert.equal(b.upFrontFee(norm, '20:00', null), 0);
-  // Marked deposit but no fee on the slot: still paid.
-  const noFee = b.normaliseAvailability({ ...NYE, TimeSlots: [{ TimeSlot: '2026-12-31T20:00:00', AvailablePromotions: [{ Id: 230475 }] }] });
-  assert.equal(b.upFrontFee(noFee, '20:00', '230475'), 185);
-});
-
 test('a booking held for payment is not a booking', () => {
   assert.equal(b.awaitingPayment({ Booking: { Reference: 'BR3TDNVY', Status: 'PendingPayment' } }), true);
   assert.equal(b.awaitingPayment({ Status: 'AwaitingDeposit' }), true);
   assert.equal(b.awaitingPayment({ Booking: { Reference: 'B4CJVLKW', Status: 'Confirmed' } }), false);
   assert.equal(b.awaitingPayment({ Reference: 'X1' }), false);
+});
+
+test('booking outcome: success, held for payment, card guarantee, gone', () => {
+  assert.deepEqual(b.bookingOutcome(true, 200, { Status: 'Success', Booking: { Reference: 'B4CJVLKW' } }),
+    { http: 200, body: { ok: true, reference: 'B4CJVLKW', status: 'Success' } });
+
+  // The NYE answer of 11-12-2026 (BR3TDNVY) as ResDiary's widget reads it.
+  const held = b.bookingOutcome(true, 200, {
+    Status: 'PaymentRequired', Booking: { Reference: 'BR3TDNVY' },
+    StripePublishableKey: 'pk_live_x', StripeAccountId: 'acct_1', PaymentIntentSecret: 'pi_1_secret_2', PaymentAmount: 370,
+  });
+  assert.equal(held.http, 402);
+  assert.deepEqual(held.body.payment, { reference: 'BR3TDNVY', mode: 'payment', publishableKey: 'pk_live_x', accountId: 'acct_1', clientSecret: 'pi_1_secret_2', amount: 370 });
+
+  const guarantee = b.bookingOutcome(true, 200, { Status: 'CreditCardRequired', Booking: { Reference: 'X1' }, StripePublishableKey: 'pk', SetupIntentClientSecret: 'seti_secret' });
+  assert.equal(guarantee.body.payment.mode, 'setup');
+  assert.equal(guarantee.body.payment.clientSecret, 'seti_secret');
+
+  // Held but no card details: never a booking.
+  assert.equal(b.bookingOutcome(true, 200, { Status: 'PaymentRequired', Booking: { Reference: 'X2' } }).body.reason, 'card_required');
+  assert.equal(b.bookingOutcome(true, 200, { Status: 'NoAvailability' }).body.reason, 'taken');
+  assert.equal(b.bookingOutcome(true, 200, { Status: 'Failure' }).body.ok, false);
+  // An older answer with a reference and no status still books.
+  assert.equal(b.bookingOutcome(true, 200, { Reference: 'OLD1' }).body.ok, true);
 });
