@@ -131,6 +131,42 @@ test('booking outcome: success, held for payment, card guarantee, gone', () => {
   assert.equal(b.bookingOutcome(true, 200, { Reference: 'OLD1' }).body.ok, true);
 });
 
+test('booking outcome: the first answer asks for a card; the page books again with it', () => {
+  // NYE, 11-12-2026 15:18: PaymentRequired with the key and account, nothing to confirm yet.
+  const ask = b.bookingOutcome(true, 200, {
+    Status: 'PaymentRequired', Booking: null, Errors: [], PaymentAmount: 740, FormattedPaymentAmount: '€740.00',
+    StripePublishableKey: 'pk_live_x', StripeAccountId: 'acct_1', PaymentIntentSecret: null, SetupIntentClientSecret: null,
+  });
+  assert.equal(ask.http, 402);
+  assert.deepEqual(ask.body, {
+    ok: false, reason: 'payment_required',
+    payment: { reference: null, mode: 'method', clientSecret: null, publishableKey: 'pk_live_x', accountId: 'acct_1', amount: 740 },
+  });
+
+  // Their bank wants 3-D Secure: authenticate, then book again with the intent.
+  const sca = b.bookingOutcome(true, 200, { Status: 'StripeAuthenticationRequired', PaymentIntentSecret: 'pi_9_secret_1', StripePublishableKey: 'pk', StripeAccountId: 'acct_1' });
+  assert.equal(sca.body.reason, 'authentication_required');
+  assert.equal(sca.body.payment.mode, 'action');
+  assert.equal(sca.body.payment.clientSecret, 'pi_9_secret_1');
+
+  assert.equal(b.bookingOutcome(true, 200, { Status: 'PaymentFailed' }).body.reason, 'payment_failed');
+  assert.equal(b.bookingOutcome(true, 200, { Status: 'StripeError' }).body.reason, 'payment_failed');
+  assert.equal(b.bookingOutcome(true, 200, { Status: 'Success', Booking: { Reference: 'NYE1' } }).body.ok, true);
+});
+
+test('booking payload carries the card only as Stripe ids', () => {
+  const base = { date: '2026-12-31', time: '20:00', partySize: 2, customer: { firstName: 'A', lastName: 'B', email: 'a@b.co', phone: '+35799000000' } };
+  const p = b.bookingPayload({ ...base, paymentMethodId: 'pm_1Abc234567', paymentIntentId: 'pi_3Xyz987654' });
+  assert.equal(p.PaymentMethodId, 'pm_1Abc234567');
+  assert.equal(p.PaymentIntentId, 'pi_3Xyz987654');
+  assert.equal('SetupIntentId' in p, false);
+  // Anything that is not an id of the right kind is dropped, never forwarded.
+  const junk = b.bookingPayload({ ...base, paymentMethodId: 'pi_wrongkind123', paymentIntentId: 'pi_1_secret_abc', setupIntentId: '<script>' });
+  assert.equal('PaymentMethodId' in junk, false);
+  assert.equal('PaymentIntentId' in junk, false); // a client secret is not an id
+  assert.equal('SetupIntentId' in junk, false);
+});
+
 // NYE 31/12/2026 per area, as ResDiary answered live 11-12-2026 (trimmed).
 const slot = (t, promos = []) => ({ TimeSlot: `2026-12-31T${t}:00`, HasStandardAvailability: true, AvailablePromotions: promos.map((Id) => ({ Id })) });
 const AREA = { indoor: { id: '317570', name: 'Restaurant (Indoor)' }, pergola: { id: '317572', name: 'Pergola (Outdoor)' }, sunbed: { id: '317574', name: 'Sunbed for 2' } };
