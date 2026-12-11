@@ -8,7 +8,10 @@
  *            promotions: [{ id, name, price, payUpFront }], cardRequired, raw? }
  *   POST /resdiary/book { date, time, partySize, promotionId?, areaId?, customer, specialRequests? }
  *        → 200 { ok, reference, status }                       booked
- *        → 402 { ok: false, reason: 'payment_required', payment } held, pay it
+ *        → 402 { ok: false, reason: 'payment_required', payment } take the card (mode 'method') or pay the hold
+ *        → 402 { ok: false, reason: 'authentication_required', payment } 3-D Secure, then book again with paymentIntentId
+ *        → 402 { ok: false, reason: 'payment_failed' }          card declined
+ *        (send paymentMethodId / paymentIntentId / setupIntentId back with the same booking)
  *   POST /resdiary/booking-status { reference } → { ok, reference, status }
  *
  * ── Areas: asked one by one ───────────────────────────────────────────────
@@ -163,7 +166,13 @@ function splitMobile(phone) {
 }
 
 /** The booking body. Pure, so it can be tested without ResDiary. */
-function bookingPayload({ date, time, partySize, promotionId, areaId, customer, specialRequests }) {
+/** A Stripe id the page sends back (pm_…, pi_…, seti_…), or nothing. */
+const stripeId = (v, prefix) => (typeof v === 'string' && new RegExp(`^${prefix}_[A-Za-z0-9]{6,200}$`).test(v) ? v : null);
+
+function bookingPayload({ date, time, partySize, promotionId, areaId, customer, specialRequests, paymentMethodId, paymentIntentId, setupIntentId }) {
+  const pm = stripeId(paymentMethodId, 'pm');
+  const pi = stripeId(paymentIntentId, 'pi');
+  const si = stripeId(setupIntentId, 'seti');
   return {
     VisitDate: date,
     VisitTime: `${time}:00`,
@@ -173,6 +182,9 @@ function bookingPayload({ date, time, partySize, promotionId, areaId, customer, 
     ...(areaId ? { AreaId: Number(areaId) } : {}),
     ...(specialRequests ? { SpecialRequests: String(specialRequests).slice(0, 500) } : {}),
     IsLeaveTimeConfirmed: true,
+    ...(pm ? { PaymentMethodId: pm } : {}),
+    ...(pi ? { PaymentIntentId: pi } : {}),
+    ...(si ? { SetupIntentId: si } : {}),
     Customer: {
       FirstName: String(customer.firstName).trim().slice(0, 60),
       Surname: String(customer.lastName).trim().slice(0, 60),
@@ -225,24 +237,38 @@ function bookingOutcome(httpOk, httpStatus, body) {
   if (httpOk && (status === 'PaymentRequired' || status === 'CreditCardRequired')) {
     const setup = status === 'CreditCardRequired';
     const clientSecret = setup ? body?.SetupIntentClientSecret : body?.PaymentIntentSecret;
-    if (reference && body?.StripePublishableKey && clientSecret) {
-      return {
-        http: 402,
-        body: {
-          ok: false,
-          reason: 'payment_required',
-          payment: {
-            reference,
-            mode: setup ? 'setup' : 'payment',
-            publishableKey: body.StripePublishableKey,
-            accountId: body.StripeAccountId ?? null,
-            clientSecret,
-            amount: typeof body.PaymentAmount === 'number' ? body.PaymentAmount : null,
-          },
-        },
-      };
+    const stripe = {
+      publishableKey: body?.StripePublishableKey ?? null,
+      accountId: body?.StripeAccountId ?? null,
+      amount: typeof body?.PaymentAmount === 'number' ? body.PaymentAmount : null,
+    };
+    // A table hold's answer: the intent exists, the page pays it.
+    if (reference && stripe.publishableKey && clientSecret) {
+      return { http: 402, body: { ok: false, reason: 'payment_required', payment: { reference, mode: setup ? 'setup' : 'payment', clientSecret, ...stripe } } };
+    }
+    // BookingWithStripeToken's first answer (proven live 11-12-2026): only the
+    // key and the restaurant's Stripe account. The page turns the card into a
+    // PaymentMethod on that account and books again with its id — exactly
+    // ResDiary's own widget (createPaymentMethod → PaymentMethodId).
+    if (stripe.publishableKey && stripe.accountId) {
+      return { http: 402, body: { ok: false, reason: 'payment_required', payment: { reference: reference ?? null, mode: 'method', clientSecret: null, ...stripe } } };
     }
     return { http: 402, body: { ok: false, reason: 'card_required', error: 'ResDiary wants a card but sent no card details', status } };
+  }
+  // The bank wants 3-D Secure: the page authenticates the intent, then books
+  // again with its id (the widget's handleCardAction → PaymentIntentId).
+  if (httpOk && status === 'StripeAuthenticationRequired' && body?.PaymentIntentSecret) {
+    return {
+      http: 402,
+      body: {
+        ok: false,
+        reason: 'authentication_required',
+        payment: { reference: reference ?? null, mode: 'action', clientSecret: body.PaymentIntentSecret, publishableKey: body?.StripePublishableKey ?? null, accountId: body?.StripeAccountId ?? null, amount: typeof body?.PaymentAmount === 'number' ? body.PaymentAmount : null },
+      },
+    };
+  }
+  if (status === 'PaymentFailed' || status === 'StripeError') {
+    return { http: 402, body: { ok: false, reason: 'payment_failed', error: 'The card was not accepted', status } };
   }
   if (status === 'NoAvailability') return { http: 409, body: { ok: false, reason: 'taken', error: 'That time has gone', status } };
   if (httpOk && reference && awaitingPayment(body)) {
@@ -352,7 +378,11 @@ function registerBookingRoutes(app, { authorized }) {
       );
       const out = bookingOutcome(r.ok, r.status, r.body);
       // The answer's shape, never its values (a client secret is in there).
-      if (!out.body.ok) console.warn('[resdiary-booking] not booked:', r.status, r.body?.Status ?? null, Object.keys(r.body || {}).join(','));
+      if (!out.body.ok) {
+        const has = (k) => (r.body?.[k] ? 1 : 0);
+        console.warn('[resdiary-booking] not booked:', r.status, r.body?.Status ?? null, '→', out.body.reason,
+          `ref=${bookingReference(r.body) ? 1 : 0} pk=${has('StripePublishableKey')} acct=${has('StripeAccountId')} pi=${has('PaymentIntentSecret')} seti=${has('SetupIntentClientSecret')} sent:pm=${b.paymentMethodId ? 1 : 0},pi=${b.paymentIntentId ? 1 : 0}`);
+      }
       return res.status(out.http).json(out.body);
     } catch (err) {
       const blocked = err instanceof rd.CloudflareBlockedError;
