@@ -13,6 +13,9 @@
  *        → 402 { ok: false, reason: 'payment_failed' }          card declined
  *        (send paymentMethodId / paymentIntentId / setupIntentId back with the same booking)
  *   POST /resdiary/booking-status { reference } → { ok, reference, status }
+ *   POST /resdiary/standby-times { date, partySize } → { ok, accepting, times | null }
+ *   POST /resdiary/standby { date, time, partySize, customer, specialRequests? }
+ *        → 200 { ok, reference } on the waitlist · 409 reason 'no_standby' | 'not_enabled' · 422 'refused' 
  *
  * ── Areas: asked one by one ───────────────────────────────────────────────
  * AvailabilitySearch names no areas (proven live 11-12-2026), so the page had
@@ -49,6 +52,7 @@
 const rd = require('./resdiary');
 
 const CHANNEL = process.env.RESDIARY_ONLINE_CHANNEL || 'ONLINE';
+const PUBLIC_BOOKING = (process.env.RESDIARY_PUBLIC_BOOKING_URL || 'https://booking.resdiary.com').replace(/\/$/, '');
 
 const isDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
 const isTime = (s) => typeof s === 'string' && /^\d{2}:\d{2}$/.test(s);
@@ -165,10 +169,22 @@ function splitMobile(phone) {
   return { MobileCountryCode: '+357', Mobile: raw };
 }
 
-/** The booking body. Pure, so it can be tested without ResDiary. */
 /** A Stripe id the page sends back (pm_…, pi_…, seti_…), or nothing. */
 const stripeId = (v, prefix) => (typeof v === 'string' && new RegExp(`^${prefix}_[A-Za-z0-9]{6,200}$`).test(v) ? v : null);
 
+/** The customer as ResDiary takes it (bookings and the standby list alike). */
+function customerPayload(customer) {
+  return {
+    FirstName: String(customer.firstName).trim().slice(0, 60),
+    Surname: String(customer.lastName).trim().slice(0, 60),
+    Email: String(customer.email).trim().slice(0, 200),
+    ...splitMobile(customer.phone),
+    ReceiveEmailMarketing: customer.marketing === true,
+    ReceiveSmsMarketing: false,
+  };
+}
+
+/** The booking body. Pure, so it can be tested without ResDiary. */
 function bookingPayload({ date, time, partySize, promotionId, areaId, customer, specialRequests, paymentMethodId, paymentIntentId, setupIntentId }) {
   const pm = stripeId(paymentMethodId, 'pm');
   const pi = stripeId(paymentIntentId, 'pi');
@@ -185,15 +201,43 @@ function bookingPayload({ date, time, partySize, promotionId, areaId, customer, 
     ...(pm ? { PaymentMethodId: pm } : {}),
     ...(pi ? { PaymentIntentId: pi } : {}),
     ...(si ? { SetupIntentId: si } : {}),
-    Customer: {
-      FirstName: String(customer.firstName).trim().slice(0, 60),
-      Surname: String(customer.lastName).trim().slice(0, 60),
-      Email: String(customer.email).trim().slice(0, 200),
-      ...splitMobile(customer.phone),
-      ReceiveEmailMarketing: customer.marketing === true,
-      ReceiveSmsMarketing: false,
-    },
+    Customer: customerPayload(customer),
   };
+}
+
+// ── The standby list (ResDiary's waitlist) ──────────────────────────────────
+// A sold-out night (owner, 11-12-2026: "prompt to get on the waitlist (theres
+// a resdiary function)"). The Consumer API adds to it (AddToStandbyList) but
+// cannot say WHICH times take standby; ResDiary's own booking page reads that
+// from its public StandbyAvailabilityForDateRange, so this does too (read-only,
+// no credentials). A close-out takes no standby: no times, no waitlist.
+
+/** The AddToStandbyList body. Pure, for tests. */
+function standbyPayload({ date, time, partySize, customer, specialRequests }) {
+  return {
+    VisitDate: date,
+    VisitTime: `${time}:00`,
+    PartySize: partySize,
+    ChannelCode: CHANNEL,
+    ...(specialRequests ? { SpecialRequests: String(specialRequests).slice(0, 500) } : {}),
+    Customer: customerPayload(customer),
+  };
+}
+
+/** StandbyAvailabilityForDateRange's answer → that date's standby times ("HH:MM", sorted). Pure. */
+function standbyTimesOf(body, date) {
+  const day = (Array.isArray(body?.AvailableDates) ? body.AvailableDates : []).find((d) => String(d?.Date ?? '').slice(0, 10) === date);
+  const times = (Array.isArray(day?.AvailableTimes) ? day.AvailableTimes : []).map((t) => hhmm(t?.TimeSlot)).filter(Boolean);
+  return [...new Set(times)].sort();
+}
+
+/** AddToStandbyList's answer → what /standby replies. Pure, for tests. */
+function standbyOutcome(httpOk, httpStatus, body) {
+  const status = body?.Status ?? null;
+  if (httpOk && status === 'Success') return { http: 200, body: { ok: true, reference: body?.Booking?.Reference ?? null, status } };
+  if (status === 'NoAvailability') return { http: 409, body: { ok: false, reason: 'no_standby', error: 'No waitlist for that time', status } };
+  if (status === 'OnlineStandbylistNotEnabled') return { http: 409, body: { ok: false, reason: 'not_enabled', error: 'The online waitlist is off', status } };
+  return { http: httpOk ? 422 : 502, body: { ok: false, reason: 'refused', error: `ResDiary did not add it (HTTP ${httpStatus}${status ? `, ${status}` : ''})`, status } };
 }
 
 function validBooking(b) {
@@ -391,6 +435,50 @@ function registerBookingRoutes(app, { authorized }) {
     }
   });
 
+  // Which times the night takes standby for, and whether the list is on at all.
+  app.post('/resdiary/standby-times', async (req, res) => {
+    const site = guard(req, res);
+    if (!site) return;
+    const { date, partySize } = req.body || {};
+    const n = Number(partySize);
+    if (!isDate(date) || !Number.isInteger(n) || n < 1 || n > 20) return res.status(400).json({ error: 'expected { date: YYYY-MM-DD, partySize: 1–20 }' });
+    const [setup, open] = await Promise.allSettled([
+      rd.rdGet(`/api/ConsumerApi/v1/Restaurant/${encodeURIComponent(site)}/Setup`, { query: { date, channelCode: CHANNEL } }),
+      fetch(`${PUBLIC_BOOKING}/api/Restaurant/${encodeURIComponent(site)}/StandbyAvailabilityForDateRange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'Mozilla/5.0 (compatible; AgoraWhatsOn/1.0)' },
+        body: JSON.stringify({ DateFrom: `${date}T00:00:00`, DateTo: `${date}T00:00:00`, PartySize: n, ChannelCode: CHANNEL }),
+        signal: AbortSignal.timeout(15_000),
+      }).then(async (r) => (r.ok ? r.json() : Promise.reject(new Error(`public standby ${r.status}`)))),
+    ]);
+    const accepting = setup.status === 'fulfilled' ? setup.value?.AcceptStandbyBookings !== false : null;
+    if (open.status === 'rejected') console.warn('[resdiary-booking] standby times unknown:', open.reason?.message);
+    return res.json({ ok: true, accepting, times: open.status === 'fulfilled' ? standbyTimesOf(open.value, date) : null });
+  });
+
+  // A guest onto the standby list. Never retried: a timeout may have added them.
+  app.post('/resdiary/standby', async (req, res) => {
+    const site = guard(req, res);
+    if (!site) return;
+    const invalid = validBooking(req.body);
+    if (invalid) return res.status(400).json({ error: invalid });
+    const b = req.body;
+    try {
+      const r = await rd.rdSendJson(
+        'POST',
+        `/api/ConsumerApi/v1/Restaurant/${encodeURIComponent(site)}/AddToStandbyList`,
+        standbyPayload({ ...b, partySize: Number(b.partySize) }),
+        { maxAttempts: 1 },
+      );
+      const out = standbyOutcome(r.ok, r.status, r.body);
+      if (!out.body.ok) console.warn('[resdiary-booking] not on standby:', r.status, r.body?.Status ?? null, (r.body?.Errors || []).join('; ').slice(0, 200));
+      return res.status(out.http).json(out.body);
+    } catch (err) {
+      const blocked = err instanceof rd.CloudflareBlockedError;
+      return res.status(502).json({ ok: false, reason: 'unknown', error: err.message, ...(blocked ? { hint: 'This egress IP is not whitelisted by ResDiary.' } : {}) });
+    }
+  });
+
   // A booking as the diary has it now — after a held table is paid, proof it
   // was confirmed. Read-only; answers its status and nothing personal.
   app.post('/resdiary/booking-status', async (req, res) => {
@@ -411,5 +499,5 @@ function registerBookingRoutes(app, { authorized }) {
 module.exports = {
   registerBookingRoutes,
   availabilityWithAreas,
-  _internal: { normaliseAvailability, areasOf, promotionsOf, mergeAreas, bookingPayload, validBooking, bookingReference, awaitingPayment, bookingOutcome, splitMobile, hhmm },
+  _internal: { normaliseAvailability, areasOf, promotionsOf, mergeAreas, bookingPayload, validBooking, bookingReference, awaitingPayment, bookingOutcome, splitMobile, hhmm, standbyPayload, standbyTimesOf, standbyOutcome },
 };
