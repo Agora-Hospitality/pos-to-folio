@@ -1867,6 +1867,7 @@ function registerResdiaryRoutes(app) {
 
 module.exports = {
   registerResdiaryRoutes,
+  authorized,
   runBackfill,
   runReconcile,
   getStatus,
