@@ -11,6 +11,13 @@
  *        → 402 { ok: false, reason: 'payment_required', payment } held, pay it
  *   POST /resdiary/booking-status { reference } → { ok, reference, status }
  *
+ * ── Areas: asked one by one ───────────────────────────────────────────────
+ * AvailabilitySearch names no areas (proven live 11-12-2026), so the page had
+ * no Area picker. ResDiary's own booking page reads the areas from Setup and
+ * asks AvailabilitySearch once per area (AreaId); /availability does the
+ * same (availabilityWithAreas). On a night with a promotion, an area that
+ * never offers it (Sunbed for 2 on NYE) is left out, not greyed.
+ *
  * ── Paid up front: the table is HELD until the guest pays ────────────────
  * A promotion with a fee (NYE Dinner: €185 a head) answers the booking with
  * Status "PaymentRequired" (a deposit) or "CreditCardRequired" (a card
@@ -113,6 +120,36 @@ function normaliseAvailability(body, promotionId) {
     body?.CreditCardRequired === true ||
     (asked != null && (promotions.some((p) => p.id === asked && p.payUpFront) || slots.some((sl) => sl.fees?.[asked] > 0)));
   return { slots, areas, promotions, cardRequired };
+}
+
+/** One area's slots, as a key: identical keys for every area mean AreaId was ignored. */
+const slotKey = (norm) => norm.slots.map((sl) => `${sl.time}:${sl.promotionIds.join("+")}`).join(",");
+
+/** An area has this time (under the promotion, when there is one). */
+function areaHas(norm, time, promotionId) {
+  const sl = norm.slots.find((x) => x.time === time);
+  if (!sl) return false;
+  return promotionId ? sl.promotionIds.map(String).includes(String(promotionId)) : true;
+}
+
+/**
+ * The whole-diary answer plus one answer per area (asked with AreaId) → each
+ * slot's areas. Pure, for tests.
+ *   base     normaliseAvailability of the search without an area
+ *   perArea  [{ area: { id, name }, norm }] at the party's size
+ *   offers   ids of the areas that offer the promotion at all (null = all)
+ * When every area answered the same, AreaId was not honoured: no areas.
+ */
+function mergeAreas(base, perArea, promotionId, offers) {
+  if (!perArea.length) return base;
+  const keys = new Set(perArea.map((p) => slotKey(p.norm)));
+  if (perArea.length > 1 && keys.size === 1) return { ...base, areas: [], slots: base.slots.map((sl) => ({ ...sl, areaIds: [] })) };
+  const shown = perArea.filter((p) => !offers || offers.has(p.area.id));
+  const slots = base.slots.map((sl) => ({
+    ...sl,
+    areaIds: shown.filter((p) => areaHas(p.norm, sl.time, promotionId)).map((p) => p.area.id),
+  }));
+  return { ...base, areas: shown.map((p) => p.area), slots };
 }
 
 /** "+357 99 123456" → { MobileCountryCode: "+357", Mobile: "99123456" } (best effort). */
@@ -218,6 +255,47 @@ function bookingOutcome(httpOk, httpStatus, body) {
   };
 }
 
+const AREAS_TTL_MS = 10 * 60 * 1000;
+const areasCache = new Map(); // date → { at, areas }
+const offersCache = new Map(); // date|promotion → { at, ids }
+const fresh = (hit) => hit && Date.now() - hit.at < AREAS_TTL_MS;
+
+/**
+ * /availability's answer with each slot's areas, from three kinds of read
+ * passed in (so a test or a stand-in can feed them): search(areaId?, partySize)
+ * → an AvailabilitySearch body, setup() → a Setup body. Areas and which of
+ * them offer the night's promotion (asked for 2) are kept 10 minutes.
+ */
+async function availabilityWithAreas({ date, partySize, promotionId, search, setup }) {
+  const baseBody = await search(null, partySize);
+  const base = normaliseAvailability(baseBody, promotionId);
+  let areas = fresh(areasCache.get(date)) ? areasCache.get(date).areas : null;
+  if (!areas) {
+    try {
+      areas = areasOf(await setup());
+    } catch (err) {
+      console.warn('[resdiary-booking] setup failed, no areas:', err.message);
+      areas = [];
+    }
+    areasCache.set(date, { at: Date.now(), areas });
+  }
+  if (!areas.length) return { base, baseBody, out: base };
+  const perArea = await Promise.all(areas.map(async (area) => ({ area, norm: normaliseAvailability(await search(area.id, partySize), promotionId) })));
+  let offers = null;
+  const anyPromos = base.slots.some((sl) => sl.promotionIds.length);
+  if (promotionId && anyPromos) {
+    const key = `${date}|${promotionId}`;
+    let hit = offersCache.get(key);
+    if (!fresh(hit)) {
+      const atTwo = partySize === 2 ? perArea : await Promise.all(areas.map(async (area) => ({ area, norm: normaliseAvailability(await search(area.id, 2), promotionId) })));
+      hit = { at: Date.now(), ids: atTwo.filter((p) => p.norm.slots.some((sl) => sl.promotionIds.map(String).includes(String(promotionId)))).map((p) => p.area.id) };
+      offersCache.set(key, hit);
+    }
+    offers = new Set(hit.ids);
+  }
+  return { base, baseBody, out: mergeAreas(base, perArea, promotionId, offers) };
+}
+
 function registerBookingRoutes(app, { authorized }) {
   const guard = (req, res) => {
     if (!authorized(req)) { res.status(403).json({ error: 'forbidden' }); return null; }
@@ -235,17 +313,25 @@ function registerBookingRoutes(app, { authorized }) {
     if (!isDate(date) || !Number.isInteger(n) || n < 1 || n > 20) {
       return res.status(400).json({ error: 'expected { date: YYYY-MM-DD, partySize: 1–20, promotionId? }' });
     }
-    try {
+    const base = `/api/ConsumerApi/v1/Restaurant/${encodeURIComponent(site)}`;
+    const search = async (areaId, size) => {
       const r = await rd.rdSendJson(
         'POST',
-        `/api/ConsumerApi/v1/Restaurant/${encodeURIComponent(site)}/AvailabilitySearch`,
-        { VisitDate: date, PartySize: n, ChannelCode: CHANNEL, ...(promotionId ? { PromotionId: Number(promotionId) } : {}) },
+        `${base}/AvailabilitySearch`,
+        { VisitDate: date, PartySize: size, ChannelCode: CHANNEL, ...(promotionId ? { PromotionId: Number(promotionId) } : {}), ...(areaId ? { AreaId: Number(areaId) } : {}) },
         { maxAttempts: 2 }, // a read: safe to retry
       );
-      if (!r.ok) return res.status(502).json({ ok: false, error: `ResDiary answered ${r.status}`, status: r.status, body: r.body });
-      const out = normaliseAvailability(r.body, promotionId);
-      return res.json({ ok: true, ...out, ...(req.query.raw ? { raw: r.body } : {}) });
+      if (!r.ok) throw Object.assign(new Error(`ResDiary answered ${r.status}`), { status: r.status, body: r.body });
+      return r.body;
+    };
+    try {
+      const { baseBody, out } = await availabilityWithAreas({
+        date, partySize: n, promotionId, search,
+        setup: () => rd.rdGet(`${base}/Setup`, { query: { date, channelCode: CHANNEL } }),
+      });
+      return res.json({ ok: true, ...out, ...(req.query.raw ? { raw: baseBody } : {}) });
     } catch (err) {
+      if (err.status) return res.status(502).json({ ok: false, error: err.message, status: err.status, body: err.body });
       const blocked = err instanceof rd.CloudflareBlockedError;
       return res.status(502).json({ ok: false, error: err.message, ...(blocked ? { hint: 'This egress IP is not whitelisted by ResDiary.' } : {}) });
     }
@@ -294,5 +380,6 @@ function registerBookingRoutes(app, { authorized }) {
 
 module.exports = {
   registerBookingRoutes,
-  _internal: { normaliseAvailability, areasOf, promotionsOf, bookingPayload, validBooking, bookingReference, awaitingPayment, bookingOutcome, splitMobile, hhmm },
+  availabilityWithAreas,
+  _internal: { normaliseAvailability, areasOf, promotionsOf, mergeAreas, bookingPayload, validBooking, bookingReference, awaitingPayment, bookingOutcome, splitMobile, hhmm },
 };

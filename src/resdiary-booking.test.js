@@ -130,3 +130,43 @@ test('booking outcome: success, held for payment, card guarantee, gone', () => {
   // An older answer with a reference and no status still books.
   assert.equal(b.bookingOutcome(true, 200, { Reference: 'OLD1' }).body.ok, true);
 });
+
+// NYE 31/12/2026 per area, as ResDiary answered live 11-12-2026 (trimmed).
+const slot = (t, promos = []) => ({ TimeSlot: `2026-12-31T${t}:00`, HasStandardAvailability: true, AvailablePromotions: promos.map((Id) => ({ Id })) });
+const AREA = { indoor: { id: '317570', name: 'Restaurant (Indoor)' }, pergola: { id: '317572', name: 'Pergola (Outdoor)' }, sunbed: { id: '317574', name: 'Sunbed for 2' } };
+
+test('areas: each slot lists the areas that offer the promotion then; an area that never does is left out', () => {
+  const base = b.normaliseAvailability({ TimeSlots: [slot('19:00', [230475]), slot('20:00', [230475]), slot('22:00')] }, '230475');
+  const perArea = [
+    { area: AREA.indoor, norm: b.normaliseAvailability({ TimeSlots: [slot('19:00', [230475]), slot('20:00', [230475])] }, '230475') },
+    { area: AREA.pergola, norm: b.normaliseAvailability({ TimeSlots: [slot('20:00', [230475])] }, '230475') },
+    { area: AREA.sunbed, norm: b.normaliseAvailability({ TimeSlots: [slot('19:00'), slot('20:00'), slot('22:00')] }, '230475') },
+  ];
+  const out = b.mergeAreas(base, perArea, '230475', new Set(['317570', '317572']));
+  assert.deepEqual(out.areas.map((a) => a.name), ['Restaurant (Indoor)', 'Pergola (Outdoor)']);
+  assert.deepEqual(Object.fromEntries(out.slots.map((s) => [s.time, s.areaIds])), { '19:00': ['317570'], '20:00': ['317570', '317572'], '22:00': [] });
+});
+
+test('areas: every area answering the same means AreaId was ignored — no areas', () => {
+  const same = b.normaliseAvailability({ TimeSlots: [slot('20:00')] });
+  const out = b.mergeAreas(same, [{ area: AREA.indoor, norm: same }, { area: AREA.pergola, norm: same }], null, null);
+  assert.deepEqual(out.areas, []);
+});
+
+test('areas: read from Setup, asked per area, offers kept', async () => {
+  const asked = [];
+  const bodies = {
+    any: { TimeSlots: [slot('20:00', [230475])] },
+    317570: { TimeSlots: [slot('20:00', [230475])] },
+    317572: { TimeSlots: [] },
+    317574: { TimeSlots: [slot('20:00')] },
+  };
+  const { out } = await require('./resdiary-booking').availabilityWithAreas({
+    date: '2099-12-31', partySize: 2, promotionId: '230475',
+    search: async (areaId, size) => { asked.push(`${areaId ?? 'any'}@${size}`); return bodies[areaId ?? 'any']; },
+    setup: async () => ({ Areas: [{ Id: 317570, Name: 'Restaurant (Indoor)' }, { Id: 317572, Name: 'Pergola (Outdoor)' }, { Id: 317574, Name: 'Sunbed for 2' }] }),
+  });
+  assert.deepEqual(out.areas.map((a) => a.id), ['317570']);
+  assert.deepEqual(out.slots[0].areaIds, ['317570']);
+  assert.deepEqual(asked, ['any@2', '317570@2', '317572@2', '317574@2']);
+});
