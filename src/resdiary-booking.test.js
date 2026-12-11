@@ -69,3 +69,51 @@ test('booking body: area sent as a number; a bad area id is refused', () => {
   assert.equal(b.validBooking({ ...ok, areaId: '315306' }), null);
   assert.match(b.validBooking({ ...ok, areaId: 'pergola' }), /areaId/);
 });
+
+// The shapes ResDiary returned live for 31/12/2026 (11-12-2026), trimmed.
+const NYE = {
+  TimeSlots: [
+    { TimeSlot: '2026-12-31T20:00:00.0000000', HasStandardAvailability: true, StandardAvailabilityFeeAmount: 0,
+      AvailablePromotions: [{ Id: 230475, FeeAmount: 370, LeaveTime: '21:25:00', BasePrice: 185 }] },
+    { TimeSlot: '2026-12-31T09:00:00.0000000', HasStandardAvailability: true, StandardAvailabilityFeeAmount: 0, AvailablePromotions: [] },
+  ],
+  Promotions: [
+    { Id: 230475, Name: "New Year's Eve Dinner\t", MayRequireCreditCard: false, MayRequireDeposit: true, FullPrice: 185, IsInternalOnly: false },
+    { Id: 222848, Name: 'Jazz Night', MayRequireCreditCard: false, MayRequireDeposit: false, FullPrice: 0, IsInternalOnly: false },
+    { Id: 1, Name: 'Staff only', MayRequireDeposit: false, IsInternalOnly: true },
+  ],
+  StandardAvailabilityMayRequireCreditCard: false,
+};
+
+test('availability: promotions listed by name and price, internal ones left out', () => {
+  const out = b.normaliseAvailability(NYE);
+  assert.deepEqual(out.promotions, [
+    { id: '230475', name: "New Year's Eve Dinner", price: 185, payUpFront: true },
+    { id: '222848', name: 'Jazz Night', price: 0, payUpFront: false },
+  ]);
+  assert.deepEqual(out.slots.find((s) => s.time === '20:00').fees, { 230475: 370 });
+});
+
+test('availability: a paid promotion asked for reads as card required', () => {
+  assert.equal(b.normaliseAvailability(NYE, '230475').cardRequired, true);
+  assert.equal(b.normaliseAvailability(NYE, '222848').cardRequired, false);
+  assert.equal(b.normaliseAvailability(NYE).cardRequired, false);
+});
+
+test('up-front fee: paid promotion refused, unoffered time null, plain table free', () => {
+  const norm = b.normaliseAvailability(NYE);
+  assert.equal(b.upFrontFee(norm, '20:00', '230475'), 370);
+  assert.equal(b.upFrontFee(norm, '09:00', '230475'), null);
+  assert.equal(b.upFrontFee(norm, '21:00', '230475'), null);
+  assert.equal(b.upFrontFee(norm, '20:00', null), 0);
+  // Marked deposit but no fee on the slot: still paid.
+  const noFee = b.normaliseAvailability({ ...NYE, TimeSlots: [{ TimeSlot: '2026-12-31T20:00:00', AvailablePromotions: [{ Id: 230475 }] }] });
+  assert.equal(b.upFrontFee(noFee, '20:00', '230475'), 185);
+});
+
+test('a booking held for payment is not a booking', () => {
+  assert.equal(b.awaitingPayment({ Booking: { Reference: 'BR3TDNVY', Status: 'PendingPayment' } }), true);
+  assert.equal(b.awaitingPayment({ Status: 'AwaitingDeposit' }), true);
+  assert.equal(b.awaitingPayment({ Booking: { Reference: 'B4CJVLKW', Status: 'Confirmed' } }), false);
+  assert.equal(b.awaitingPayment({ Reference: 'X1' }), false);
+});

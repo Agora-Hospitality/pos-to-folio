@@ -4,9 +4,17 @@
  * there rather than click and go to an external site").
  *
  *   POST /resdiary/availability { date, partySize, promotionId? }
- *        → { ok, slots: [{ time, promotionIds, areaIds }], areas: [{ id, name }], cardRequired, raw? }
+ *        → { ok, slots: [{ time, promotionIds, areaIds, fees?, standardFee? }], areas: [{ id, name }],
+ *            promotions: [{ id, name, price, payUpFront }], cardRequired, raw? }
  *   POST /resdiary/book { date, time, partySize, promotionId?, areaId?, customer, specialRequests? }
  *        → { ok, reference, status, raw? }
+ *
+ * ── Paid up front: never booked here ──────────────────────────────────────
+ * A promotion with a fee (NYE Dinner: €185 a head, live 11-12-2026) needs a
+ * card. Booked here without one, ResDiary returned a reference for a booking
+ * waiting on payment that never reached the diary or sent an email, and the
+ * page said thank you. So /book first asks AvailabilitySearch what the time
+ * costs and refuses (402 card_required) anything that is not free.
  *
  * Both go through the Consumer API with the same credentials as every other
  * call here (only this service's static egress is whitelisted).
@@ -47,8 +55,22 @@ function areasOf(body) {
     .map((a) => ({ id: String(a.id), name: a.name.trim() }));
 }
 
+/** The day's promotions as ResDiary lists them; internal-only ones left out. */
+function promotionsOf(body) {
+  const list = Array.isArray(body?.Promotions) ? body.Promotions : [];
+  return list
+    .filter((p) => p && p.Id != null && p.IsInternalOnly !== true)
+    .map((p) => ({
+      id: String(p.Id),
+      name: String(p.Name ?? '').trim(),
+      price: typeof p.FullPrice === 'number' ? p.FullPrice : null,
+      payUpFront: p.MayRequireDeposit === true || p.MayRequireCreditCard === true,
+    }))
+    .filter((p) => p.name);
+}
+
 /** AvailabilitySearch answer → the slots a guest can pick. */
-function normaliseAvailability(body) {
+function normaliseAvailability(body, promotionId) {
   const list = Array.isArray(body?.TimeSlots) ? body.TimeSlots : Array.isArray(body) ? body : [];
   const areas = areasOf(body);
   const slots = [];
@@ -60,14 +82,48 @@ function normaliseAvailability(body) {
     const promos = Array.isArray(s?.AvailablePromotions) ? s.AvailablePromotions : [];
     // Which areas still have a table at this time; a slot that doesn't say has them all.
     const areaIds = (idsOf(s?.AvailableAreaIds) ?? idsOf(s?.AreaIds) ?? idsOf(s?.AvailableAreas) ?? idsOf(s?.Areas) ?? areas.map((a) => a.id)).map(String);
-    slots.push({ time, promotionIds: promos.map((p) => p?.Id ?? p?.PromotionId).filter((x) => x != null), areaIds });
+    // What each promotion charges up front at this time (FeeAmount, for the whole party).
+    const fees = {};
+    for (const p of promos) {
+      const id = p?.Id ?? p?.PromotionId;
+      if (id != null && typeof p?.FeeAmount === 'number' && p.FeeAmount > 0) fees[String(id)] = p.FeeAmount;
+    }
+    const standardFee = typeof s?.StandardAvailabilityFeeAmount === 'number' && s.StandardAvailabilityFeeAmount > 0 ? s.StandardAvailabilityFeeAmount : 0;
+    slots.push({
+      time,
+      promotionIds: promos.map((p) => p?.Id ?? p?.PromotionId).filter((x) => x != null),
+      areaIds,
+      ...(Object.keys(fees).length ? { fees } : {}),
+      ...(standardFee ? { standardFee } : {}),
+    });
   }
   slots.sort((a, b) => a.time.localeCompare(b.time));
+  const promotions = promotionsOf(body);
+  const asked = promotionId != null && promotionId !== '' ? String(promotionId) : null;
   const cardRequired =
     body?.StandardAvailabilityMayRequireCreditCard === true ||
     body?.PromotionsRequireCreditCard === true ||
-    body?.CreditCardRequired === true;
-  return { slots, areas, cardRequired };
+    body?.CreditCardRequired === true ||
+    (asked != null && (promotions.some((p) => p.id === asked && p.payUpFront) || slots.some((sl) => sl.fees?.[asked] > 0)));
+  return { slots, areas, promotions, cardRequired };
+}
+
+/**
+ * What ResDiary charges up front for this time: the promotion's fee, else a
+ * plain table's. 0 = free; null = the time isn't offered (under the promotion).
+ * A promotion marked deposit/card with no fee listed still counts as paid.
+ */
+function upFrontFee(norm, time, promotionId) {
+  const slot = norm.slots.find((sl) => sl.time === time);
+  if (!slot) return null;
+  if (promotionId != null && promotionId !== '') {
+    const id = String(promotionId);
+    if (!slot.promotionIds.map(String).includes(id)) return null;
+    if (slot.fees?.[id] > 0) return slot.fees[id];
+    const promo = norm.promotions.find((p) => p.id === id);
+    return promo?.payUpFront ? promo.price || 1 : 0;
+  }
+  return slot.standardFee || 0;
 }
 
 /** "+357 99 123456" → { MobileCountryCode: "+357", Mobile: "99123456" } (best effort). */
@@ -121,6 +177,12 @@ function bookingReference(body) {
   return body?.Booking?.Reference ?? body?.Reference ?? body?.BookingReference ?? null;
 }
 
+/** A booking ResDiary holds until it is paid ("PendingPayment" …) is not a booking. */
+function awaitingPayment(body) {
+  const status = String(body?.Booking?.Status ?? body?.Status ?? body?.BookingStatus ?? '');
+  return /pend|await|unpaid|payment ?required/i.test(status);
+}
+
 function registerBookingRoutes(app, { authorized }) {
   const guard = (req, res) => {
     if (!authorized(req)) { res.status(403).json({ error: 'forbidden' }); return null; }
@@ -146,7 +208,7 @@ function registerBookingRoutes(app, { authorized }) {
         { maxAttempts: 2 }, // a read: safe to retry
       );
       if (!r.ok) return res.status(502).json({ ok: false, error: `ResDiary answered ${r.status}`, status: r.status, body: r.body });
-      const out = normaliseAvailability(r.body);
+      const out = normaliseAvailability(r.body, promotionId);
       return res.json({ ok: true, ...out, ...(req.query.raw ? { raw: r.body } : {}) });
     } catch (err) {
       const blocked = err instanceof rd.CloudflareBlockedError;
@@ -160,6 +222,22 @@ function registerBookingRoutes(app, { authorized }) {
     const invalid = validBooking(req.body);
     if (invalid) return res.status(400).json({ error: invalid });
     const b = req.body;
+    // Paid up front → never booked here (see the header).
+    try {
+      const check = await rd.rdSendJson(
+        'POST',
+        `/api/ConsumerApi/v1/Restaurant/${encodeURIComponent(site)}/AvailabilitySearch`,
+        { VisitDate: b.date, PartySize: Number(b.partySize), ChannelCode: CHANNEL, ...(b.promotionId ? { PromotionId: Number(b.promotionId) } : {}) },
+        { maxAttempts: 2 }, // a read: safe to retry
+      );
+      if (!check.ok) return res.status(502).json({ ok: false, reason: 'refused', error: `ResDiary answered ${check.status} to the price check` });
+      const fee = upFrontFee(normaliseAvailability(check.body, b.promotionId), b.time, b.promotionId);
+      if (fee === null) return res.status(409).json({ ok: false, reason: 'taken', error: 'That time is no longer offered' });
+      if (fee > 0) return res.status(402).json({ ok: false, reason: 'card_required', fee, error: 'Paid up front: book it on ResDiary' });
+    } catch (err) {
+      const blocked = err instanceof rd.CloudflareBlockedError;
+      return res.status(502).json({ ok: false, reason: 'refused', error: err.message, ...(blocked ? { hint: 'This egress IP is not whitelisted by ResDiary.' } : {}) });
+    }
     try {
       const r = await rd.rdSendJson(
         'POST',
@@ -168,6 +246,10 @@ function registerBookingRoutes(app, { authorized }) {
         { maxAttempts: 1 }, // never replay a booking
       );
       const reference = bookingReference(r.body);
+      if (r.ok && reference && awaitingPayment(r.body)) {
+        console.warn('[resdiary-booking] held for payment, not booked:', reference, r.body?.Booking?.Status ?? r.body?.Status);
+        return res.status(402).json({ ok: false, reason: 'card_required', error: 'ResDiary is holding it for payment', status: r.status });
+      }
       if (!r.ok || !reference) {
         const cardRequired = /credit ?card|stripe|deposit/i.test(JSON.stringify(r.body ?? ''));
         return res.status(r.ok ? 502 : r.status === 400 ? 409 : 502).json({
@@ -189,5 +271,5 @@ function registerBookingRoutes(app, { authorized }) {
 
 module.exports = {
   registerBookingRoutes,
-  _internal: { normaliseAvailability, areasOf, bookingPayload, validBooking, bookingReference, splitMobile, hhmm },
+  _internal: { normaliseAvailability, areasOf, promotionsOf, upFrontFee, bookingPayload, validBooking, bookingReference, awaitingPayment, splitMobile, hhmm },
 };
