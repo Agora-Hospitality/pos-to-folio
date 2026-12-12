@@ -206,3 +206,25 @@ test('areas: read from Setup, asked per area, offers kept', async () => {
   assert.deepEqual(out.slots[0].areaIds, ['317570']);
   assert.deepEqual(asked, ['any@2', '317570@2', '317572@2', '317574@2']);
 });
+
+test('standby: the night\'s waitlist times, the body, and ResDiary\'s answers', () => {
+  // NYE 31/12/2026 as ResDiary's public StandbyAvailabilityForDateRange answered, 11-12-2026 (trimmed).
+  const open = { AvailableDates: [{ Date: '2026-12-31T00:00:00', AvailableTimes: [{ TimeSlot: '20:00:00' }, { TimeSlot: '19:00:00' }, { TimeSlot: '19:00:00' }] }, { Date: '2027-01-01T00:00:00', AvailableTimes: [{ TimeSlot: '08:00:00' }] }] };
+  assert.deepEqual(b.standbyTimesOf(open, '2026-12-31'), ['19:00', '20:00']);
+  assert.deepEqual(b.standbyTimesOf(open, '2026-12-30'), []);
+  assert.deepEqual(b.standbyTimesOf(null, '2026-12-31'), []);
+
+  const p = b.standbyPayload({ date: '2026-12-31', time: '20:00', partySize: 2, customer: { firstName: ' Maria ', lastName: 'Georgiou', email: 'm@x.co', phone: '+357 99 123456' }, specialRequests: 'Any time' });
+  assert.equal(p.VisitTime, '20:00:00');
+  assert.equal(p.PartySize, 2);
+  assert.equal(p.Customer.FirstName, 'Maria');
+  assert.equal(p.Customer.Mobile, '99123456');
+  assert.equal(p.SpecialRequests, 'Any time');
+  assert.equal('PromotionId' in p, false);
+
+  assert.deepEqual(b.standbyOutcome(true, 200, { Status: 'Success', Booking: { Reference: 'SBY1' } }).body, { ok: true, reference: 'SBY1', status: 'Success' });
+  assert.equal(b.standbyOutcome(true, 200, { Status: 'NoAvailability' }).body.reason, 'no_standby');
+  assert.equal(b.standbyOutcome(true, 200, { Status: 'OnlineStandbylistNotEnabled' }).body.reason, 'not_enabled');
+  assert.equal(b.standbyOutcome(true, 200, { Status: 'CustomerBlocked' }).body.reason, 'refused');
+  assert.equal(b.standbyOutcome(false, 500, null).http, 502);
+});
